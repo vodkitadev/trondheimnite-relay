@@ -1,0 +1,122 @@
+// Trondheimnite relay: 4-character room codes, forwards game packets between
+// the host and clients over WebSocket. No dependencies: node relay.js.
+const http = require("http");
+const crypto = require("crypto");
+
+const PORT = process.env.PORT || 8080;
+const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const MAX_PLAYERS = 48;
+const rooms = new Map(); // code -> {host, peers: Map(id -> sock), next}
+
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end("trondheimnite relay ok, rooms: " + rooms.size + "\n");
+});
+
+server.on("upgrade", (req, socket) => {
+  const key = req.headers["sec-websocket-key"];
+  if (!key) return socket.destroy();
+  const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  socket.setNoDelay(true);
+  const c = { socket, buf: Buffer.alloc(0), room: null, id: 0, frag: [], fragOp: 0 };
+  socket.on("data", (d) => {
+    c.buf = Buffer.concat([c.buf, d]);
+    try { parse(c); } catch (e) { socket.destroy(); }
+  });
+  socket.on("close", () => leave(c));
+  socket.on("error", () => socket.destroy());
+});
+
+function frame(op, payload) {
+  const len = payload.length;
+  let head;
+  if (len < 126) head = Buffer.from([0x80 | op, len]);
+  else if (len < 65536) { head = Buffer.alloc(4); head[0] = 0x80 | op; head[1] = 126; head.writeUInt16BE(len, 2); }
+  else { head = Buffer.alloc(10); head[0] = 0x80 | op; head[1] = 127; head.writeBigUInt64BE(BigInt(len), 2); }
+  return Buffer.concat([head, payload]);
+}
+const sendText = (c, obj) => c.socket.writable && c.socket.write(frame(1, Buffer.from(JSON.stringify(obj))));
+const sendBin = (c, buf) => c.socket.writable && c.socket.write(frame(2, buf));
+
+function parse(c) {
+  for (;;) {
+    const b = c.buf;
+    if (b.length < 2) return;
+    const fin = (b[0] & 0x80) !== 0, op = b[0] & 0x0f, masked = (b[1] & 0x80) !== 0;
+    let len = b[1] & 0x7f, off = 2;
+    if (len === 126) { if (b.length < 4) return; len = b.readUInt16BE(2); off = 4; }
+    else if (len === 127) { if (b.length < 10) return; len = Number(b.readBigUInt64BE(2)); off = 10; }
+    if (len > 200000) return c.socket.destroy();
+    const need = off + (masked ? 4 : 0) + len;
+    if (b.length < need) return;
+    let payload = Buffer.from(b.subarray(off + (masked ? 4 : 0), need));
+    if (masked) { const m = b.subarray(off, off + 4); for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3]; }
+    c.buf = b.subarray(need);
+    if (op === 8) { c.socket.end(frame(8, Buffer.alloc(0))); return; }
+    if (op === 9) { c.socket.write(frame(10, payload)); continue; }
+    if (op === 10) continue;
+    let fullOp = op, full = payload;
+    if (op === 0) { c.frag.push(payload); if (!fin) continue; full = Buffer.concat(c.frag); fullOp = c.fragOp; c.frag = []; }
+    else if (!fin) { c.fragOp = op; c.frag = [payload]; continue; }
+    if (fullOp === 1) onText(c, full.toString());
+    else if (fullOp === 2) onBin(c, full);
+  }
+}
+
+function newCode() {
+  for (;;) {
+    let s = "";
+    for (let i = 0; i < 4; i++) s += ALPHABET[crypto.randomInt(ALPHABET.length)];
+    if (!rooms.has(s)) return s;
+  }
+}
+
+function onText(c, text) {
+  let m; try { m = JSON.parse(text); } catch { return; }
+  if (m.op === "ping") return;
+  if (m.op === "host" && !c.room) {
+    const code = newCode();
+    const room = { code, host: c, peers: new Map(), next: 2 };
+    rooms.set(code, room);
+    c.room = room; c.id = 1;
+    sendText(c, { ev: "hosted", code });
+  } else if (m.op === "join" && !c.room) {
+    const room = rooms.get(String(m.code || "").toUpperCase().trim());
+    if (!room) return sendText(c, { ev: "error", msg: "No room with that code." });
+    if (room.peers.size + 1 >= MAX_PLAYERS) return sendText(c, { ev: "error", msg: "Room is full." });
+    c.room = room; c.id = room.next++;
+    room.peers.set(c.id, c);
+    sendText(c, { ev: "joined", id: c.id });
+    sendText(room.host, { ev: "peer", id: c.id });
+  }
+}
+
+function onBin(c, buf) {
+  const room = c.room;
+  if (!room || buf.length < 6) return;
+  const mode = buf[0], chan = buf[1], target = buf.readInt32LE(2), payload = buf.subarray(6);
+  const out = Buffer.alloc(6 + payload.length);
+  out[0] = mode; out[1] = chan; out.writeInt32LE(c.id, 2); payload.copy(out, 6);
+  const everyone = [room.host, ...room.peers.values()];
+  for (const p of everyone) {
+    if (p === c) continue;
+    if (target > 0 && p.id !== target) continue;
+    if (target < 0 && p.id === -target) continue;
+    sendBin(p, out);
+  }
+}
+
+function leave(c) {
+  const room = c.room;
+  if (!room) return;
+  c.room = null;
+  if (room.host === c) {
+    for (const p of room.peers.values()) { sendText(p, { ev: "hostgone" }); p.room = null; p.socket.end(); }
+    rooms.delete(room.code);
+  } else if (room.peers.delete(c.id)) {
+    sendText(room.host, { ev: "gone", id: c.id });
+  }
+}
+
+server.listen(PORT, () => console.log("relay listening on " + PORT));
