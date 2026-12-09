@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const PORT = process.env.PORT || 8080;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_PLAYERS = 48;
+const OPEN_VERSIONS = new Set(["0.3.0"]);
 const rooms = new Map(); // code -> {host, peers: Map(id -> sock), next}
 
 const server = http.createServer((req, res) => {
@@ -75,6 +76,7 @@ function newCode() {
 function onText(c, text) {
   let m; try { m = JSON.parse(text); } catch { return; }
   if (m.op === "ping") return;
+if ((m.op === "host" || m.op === "join") && !OPEN_VERSIONS.has(String(m.v || ""))) return sendText(c, { ev: "error", msg: "This version of Trondheimnite is closed. Please download the newest version." });
   if (m.op === "host" && !c.room) {
     const code = newCode();
     const room = { code, host: c, peers: new Map(), next: 2 };
