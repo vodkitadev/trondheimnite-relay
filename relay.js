@@ -6,7 +6,7 @@ const crypto = require("crypto");
 const PORT = process.env.PORT || 8080;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_PLAYERS = 48;
-const OPEN_VERSIONS = new Set(["0.3.1"]);
+const OPEN_VERSIONS = new Set(["0.3.1", "0.3.2"]);
 const rooms = new Map(); // code -> {host, peers: Map(id -> sock), next}
 
 const server = http.createServer((req, res) => {
