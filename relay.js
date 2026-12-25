@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const PORT = process.env.PORT || 8080;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_PLAYERS = 48;
+const LOBBY_SIZE = 16; // quick match fills a lobby to this, then opens the next
 const OPEN_VERSIONS = { has: (v) => /^1\.0\.\d+$/.test(v) };
 const rooms = new Map(); // code -> {host, peers: Map(id -> sock), next}
 
@@ -76,10 +77,22 @@ function newCode() {
 function onText(c, text) {
   let m; try { m = JSON.parse(text); } catch { return; }
   if (m.op === "ping") return;
-if ((m.op === "host" || m.op === "join") && !OPEN_VERSIONS.has(String(m.v || ""))) return sendText(c, { ev: "error", msg: "This version of Trondheimnite is closed. Please download the newest version." });
+if ((m.op === "host" || m.op === "join" || m.op === "quick") && !OPEN_VERSIONS.has(String(m.v || ""))) return sendText(c, { ev: "error", msg: "This version of Trondheimnite is closed. Please download the newest version." });
+  // Quick match: an open public room with space, or else a new one.
+  if (m.op === "quick" && !c.room) {
+    const v = String(m.v), mode = String(m.mode || "br").slice(0, 16);
+    let best = null;
+    for (const r of rooms.values()) {
+      if (r.open && r.v === v && r.mode === mode && r.peers.size + 1 < LOBBY_SIZE && (!best || r.peers.size > best.peers.size)) best = r;
+    }
+    if (best) m = { op: "join", code: best.code };
+    else m = { op: "host", open: true, v, mode };
+  }
+  // The host's match has started: nobody new gets sent here.
+  if (m.op === "lock" && c.room && c.room.host === c) { c.room.open = false; return; }
   if (m.op === "host" && !c.room) {
     const code = newCode();
-    const room = { code, host: c, peers: new Map(), next: 2 };
+    const room = { code, host: c, peers: new Map(), next: 2, open: m.open === true, v: String(m.v || ""), mode: String(m.mode || "br") };
     rooms.set(code, room);
     c.room = room; c.id = 1;
     sendText(c, { ev: "hosted", code });
