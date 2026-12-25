@@ -74,25 +74,58 @@ function newCode() {
   }
 }
 
+// Seats taken in a lobby: single players, plus every party's full size.
+function seats(room) {
+  let n = room.solos;
+  for (const p of room.parties.values()) n += p.size;
+  return n;
+}
+function seat(room, c) {
+  if (!c.party) { room.solos++; return; }
+  const p = room.parties.get(c.party) || { size: c.partySize, here: 0 };
+  p.here++;
+  room.parties.set(c.party, p);
+}
+function unseat(room, c) {
+  if (!c.party) { room.solos--; return; }
+  const p = room.parties.get(c.party);
+  if (p && --p.here <= 0) room.parties.delete(c.party);
+}
+
 function onText(c, text) {
   let m; try { m = JSON.parse(text); } catch { return; }
   if (m.op === "ping") return;
-if ((m.op === "host" || m.op === "join" || m.op === "quick") && !OPEN_VERSIONS.has(String(m.v || ""))) return sendText(c, { ev: "error", msg: "This version of Trondheimnite is closed. Please download the newest version." });
-  // Quick match: an open public room with space, or else a new one.
+if ((m.op === "host" || m.op === "join" || m.op === "quick" || m.op === "party") && !OPEN_VERSIONS.has(String(m.v || ""))) return sendText(c, { ev: "error", msg: "This version of Trondheimnite is closed. Please download the newest version." });
+  // Quick match: an open public room with space, or else a new one. Friends
+  // share a party token: the first one in saves seats for all of them.
   if (m.op === "quick" && !c.room) {
     const v = String(m.v), mode = String(m.mode || "br").slice(0, 16);
+    const party = String(m.party || "").slice(0, 12);
+    const size = party ? Math.min(Math.max(parseInt(m.size, 10) || 1, 1), LOBBY_SIZE) : 1;
     let best = null;
     for (const r of rooms.values()) {
-      if (r.open && r.v === v && r.mode === mode && r.peers.size + 1 < LOBBY_SIZE && (!best || r.peers.size > best.peers.size)) best = r;
+      if (!r.open || r.v !== v || r.mode !== mode) continue;
+      if (party && r.parties.has(party)) { best = r; break; }
+      if (seats(r) + size <= LOBBY_SIZE && (!best || seats(r) > seats(best))) best = r;
     }
+    if (party) { c.party = party; c.partySize = size; }
     if (best) m = { op: "join", code: best.code };
     else m = { op: "host", open: true, v, mode };
+  }
+  // Friends regrouping after a match: join the old code, or open it again.
+  if (m.op === "party" && !c.room) {
+    const code = String(m.code || "").toUpperCase().trim();
+    if (!/^[A-Z2-9]{4}$/.test(code)) return sendText(c, { ev: "error", msg: "No room with that code." });
+    if (rooms.has(code)) m = { op: "join", code };
+    else if (!m.lead) return sendText(c, { ev: "wait" }); // the leader isn't back yet
+    else m = { op: "host", want: code, v: m.v };
   }
   // The host's match has started: nobody new gets sent here.
   if (m.op === "lock" && c.room && c.room.host === c) { c.room.open = false; return; }
   if (m.op === "host" && !c.room) {
-    const code = newCode();
-    const room = { code, host: c, peers: new Map(), next: 2, open: m.open === true, v: String(m.v || ""), mode: String(m.mode || "br") };
+    const code = m.want || newCode();
+    const room = { code, host: c, peers: new Map(), next: 2, open: m.open === true, v: String(m.v || ""), mode: String(m.mode || "br"), solos: 0, parties: new Map() };
+    seat(room, c);
     rooms.set(code, room);
     c.room = room; c.id = 1;
     sendText(c, { ev: "hosted", code });
@@ -102,6 +135,7 @@ if ((m.op === "host" || m.op === "join" || m.op === "quick") && !OPEN_VERSIONS.h
     if (room.peers.size + 1 >= MAX_PLAYERS) return sendText(c, { ev: "error", msg: "Room is full." });
     c.room = room; c.id = room.next++;
     room.peers.set(c.id, c);
+    seat(room, c);
     sendText(c, { ev: "joined", id: c.id });
     sendText(room.host, { ev: "peer", id: c.id });
   }
@@ -130,6 +164,7 @@ function leave(c) {
     for (const p of room.peers.values()) { sendText(p, { ev: "hostgone" }); p.room = null; p.socket.end(); }
     rooms.delete(room.code);
   } else if (room.peers.delete(c.id)) {
+    unseat(room, c);
     sendText(room.host, { ev: "gone", id: c.id });
   }
 }
