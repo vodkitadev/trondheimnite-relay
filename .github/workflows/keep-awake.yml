@@ -15,5 +15,5 @@ jobs:
         env:
           KEY: sb_publishable_ADqbnMNzXI89ocINMNc1XA_8MApmfKT
         run: |
-          curl -fsS --retry 3 -H "apikey: $KEY" -H "Authorization: Bearer $KEY" \
-            "https://bbcpufpnwyrlbrkzrswa.supabase.co/rest/v1/profiles?select=id&limit=1"
+          curl -fsS --retry 3 -H "apikey: $KEY" \
+            "https://bbcpufpnwyrlbrkzrswa.supabase.co/rest/v1/rpc/ping"
