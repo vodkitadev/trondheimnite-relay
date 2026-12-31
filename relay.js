@@ -7,7 +7,7 @@ const PORT = process.env.PORT || 8080;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_PLAYERS = 48;
 const LOBBY_SIZE = 16; // quick match fills a lobby to this, then opens the next
-const OPEN_VERSIONS = new Set(["1.0.5"]); // only 1.3.0 can play online
+const OPEN_VERSIONS = new Set(["1.0.6"]); // only 1.3.1 can play with others
 const rooms = new Map(); // code -> {host, peers: Map(id -> sock), next}
 
 const server = http.createServer((req, res) => {
@@ -109,7 +109,14 @@ function onText(c, text) {
     return sendText(c, { ev: "still", names: names.slice(0, LOBBY_SIZE) });
   }
   if (!c.room && m.tag) { c.tag = String(m.tag).slice(0, 12); c.who = String(m.who || "").slice(0, 32); }
-if ((m.op === "host" || m.op === "join" || m.op === "quick" || m.op === "party") && !OPEN_VERSIONS.has(String(m.v || ""))) return sendText(c, { ev: "error", msg: "This version of Trondheimnite is closed. Please download the newest version." });
+  // Old versions (the web build stays on 1.3.0) can't play with others. Their
+  // game starts a solo match against bots when quick match fails, unless the
+  // message says "closed", so that one reply leaves the word out.
+  if ((m.op === "host" || m.op === "join" || m.op === "quick" || m.op === "party") && !OPEN_VERSIONS.has(String(m.v || ""))) {
+    const msg = m.op === "quick" ? "Online play is off for this version. Playing with bots."
+      : "Online play is closed for this version. Get the Windows download to play with others.";
+    return sendText(c, { ev: "error", msg });
+  }
   // Quick match: an open public room with space, or else a new one. Friends
   // share a party token: the first one in saves seats for all of them.
   if (m.op === "quick" && !c.room) {
