@@ -7,7 +7,7 @@ const PORT = process.env.PORT || 8080;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_PLAYERS = 48;
 const LOBBY_SIZE = 16; // quick match fills a lobby to this, then opens the next
-const OPEN_VERSIONS = new Set(["1.0.4"]); // 1.1.0 (1.0.3) is closed until the next release
+const OPEN_VERSIONS = new Set(["1.0.5"]); // only 1.3.0 can play online
 const rooms = new Map(); // code -> {host, peers: Map(id -> sock), next}
 
 const server = http.createServer((req, res) => {
@@ -21,13 +21,17 @@ server.on("upgrade", (req, socket) => {
   const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
   socket.setNoDelay(true);
-  const c = { socket, buf: Buffer.alloc(0), room: null, id: 0, frag: [], fragOp: 0 };
+  const c = { socket, buf: Buffer.alloc(0), room: null, id: 0, frag: [], fragOp: 0, seen: Date.now() };
+  clients.add(c);
   socket.on("data", (d) => {
+    c.seen = Date.now();
     c.buf = Buffer.concat([c.buf, d]);
     try { parse(c); } catch (e) { socket.destroy(); }
   });
-  socket.on("close", () => leave(c));
+  socket.on("close", () => { clients.delete(c); leave(c); });
   socket.on("error", () => socket.destroy());
+  // A closed or killed game only half-closes: don't wait for a ping to notice.
+  socket.on("end", () => socket.destroy());
 });
 
 function frame(op, payload) {
@@ -55,7 +59,7 @@ function parse(c) {
     let payload = Buffer.from(b.subarray(off + (masked ? 4 : 0), need));
     if (masked) { const m = b.subarray(off, off + 4); for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3]; }
     c.buf = b.subarray(need);
-    if (op === 8) { c.socket.end(frame(8, Buffer.alloc(0))); return; }
+    if (op === 8) { leave(c); c.socket.end(frame(8, Buffer.alloc(0))); return; }
     if (op === 9) { c.socket.write(frame(10, payload)); continue; }
     if (op === 10) continue;
     let fullOp = op, full = payload;
@@ -95,6 +99,16 @@ function unseat(room, c) {
 function onText(c, text) {
   let m; try { m = JSON.parse(text); } catch { return; }
   if (m.op === "ping") return;
+  // Party members keep their tag while they're in a match; friends back in the
+  // lobby ask who that still is, so "IN MATCH" goes away when someone quits.
+  if (m.op === "still") {
+    const tag = String(m.tag || "").slice(0, 12);
+    if (!tag) return;
+    const names = [];
+    for (const o of clients) if (o !== c && o.room && o.tag === tag) names.push(o.who);
+    return sendText(c, { ev: "still", names: names.slice(0, LOBBY_SIZE) });
+  }
+  if (!c.room && m.tag) { c.tag = String(m.tag).slice(0, 12); c.who = String(m.who || "").slice(0, 32); }
 if ((m.op === "host" || m.op === "join" || m.op === "quick" || m.op === "party") && !OPEN_VERSIONS.has(String(m.v || ""))) return sendText(c, { ev: "error", msg: "This version of Trondheimnite is closed. Please download the newest version." });
   // Quick match: an open public room with space, or else a new one. Friends
   // share a party token: the first one in saves seats for all of them.
@@ -118,7 +132,7 @@ if ((m.op === "host" || m.op === "join" || m.op === "quick" || m.op === "party")
     if (!/^[A-Z2-9]{4}$/.test(code)) return sendText(c, { ev: "error", msg: "No room with that code." });
     if (rooms.has(code)) m = { op: "join", code };
     else if (!m.lead) return sendText(c, { ev: "wait" }); // the leader isn't back yet
-    else m = { op: "host", want: code, v: m.v };
+    else m = { op: "host", want: code, v: m.v, open: m.open === true, mode: m.mode };
   }
   // The host's match has started: nobody new gets sent here.
   if (m.op === "lock" && c.room && c.room.host === c) { c.room.open = false; return; }
@@ -168,5 +182,18 @@ function leave(c) {
     sendText(room.host, { ev: "gone", id: c.id });
   }
 }
+
+// A machine that vanished without closing (network gone, lid shut) would keep
+// its room waiting for many minutes. Ping everyone and drop the silent ones, so
+// the others can move to a new host.
+const clients = new Set();
+const SILENT_MS = Number(process.env.SILENT_MS) || 30000;
+setInterval(() => {
+  const now = Date.now();
+  for (const c of clients) {
+    if (now - c.seen > SILENT_MS) c.socket.destroy();
+    else if (c.socket.writable) c.socket.write(frame(9, Buffer.alloc(0)));
+  }
+}, 5000).unref();
 
 server.listen(PORT, () => console.log("relay listening on " + PORT));
