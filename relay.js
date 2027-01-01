@@ -7,7 +7,7 @@ const PORT = process.env.PORT || 8080;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_PLAYERS = 48;
 const LOBBY_SIZE = 16; // quick match fills a lobby to this, then opens the next
-const OPEN_VERSIONS = new Set(["1.0.6"]); // only 1.3.1 can play with others
+const OPEN_VERSIONS = new Set(["1.0.7"]); // only 1.4.2 can play with others
 const rooms = new Map(); // code -> {host, peers: Map(id -> sock), next}
 
 const server = http.createServer((req, res) => {
